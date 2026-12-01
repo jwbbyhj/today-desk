@@ -1,0 +1,12 @@
+# Generated application and runtime data
+/今日课桌.exe
+/data/
+
+# Temporary and editor files
+*.tmp
+*.log
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vs/
+.vscode/
