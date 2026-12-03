@@ -14,6 +14,7 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 using ShapePath = System.Windows.Shapes.Path;
@@ -746,6 +747,24 @@ namespace TodayDesk
 
     internal static class Native
     {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+        private struct MONITORINFO
+        {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+        }
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr FindWindow(string className, string windowName);
 
@@ -757,6 +776,59 @@ namespace TodayDesk
 
         [DllImport("user32.dll")]
         private static extern bool DestroyIcon(IntPtr hIcon);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(
+            IntPtr hwnd,
+            IntPtr insertAfter,
+            int x,
+            int y,
+            int width,
+            int height,
+            uint flags);
+
+        private const uint MonitorDefaultToNearest = 2;
+        private const uint SwpNoZOrder = 0x0004;
+        private const uint SwpNoActivate = 0x0010;
+        private const uint SwpNoSize = 0x0001;
+
+        public static bool TryGetMonitorWorkArea(IntPtr hwnd, out RECT workArea)
+        {
+            IntPtr monitor = MonitorFromWindow(hwnd, MonitorDefaultToNearest);
+            var info = new MONITORINFO();
+            info.cbSize = Marshal.SizeOf(info);
+            if (monitor != IntPtr.Zero && GetMonitorInfo(monitor, ref info))
+            {
+                workArea = info.rcWork;
+                return true;
+            }
+            workArea = new RECT();
+            return false;
+        }
+
+        public static bool TryGetWindowBounds(IntPtr hwnd, out RECT bounds)
+        {
+            return GetWindowRect(hwnd, out bounds);
+        }
+
+        public static void SnapWindow(IntPtr hwnd, int left, int top, int width, int height, bool resize)
+        {
+            uint flags = SwpNoZOrder | SwpNoActivate;
+            if (!resize)
+            {
+                flags |= SwpNoSize;
+            }
+            SetWindowPos(hwnd, IntPtr.Zero, left, top, width, height, flags);
+        }
 
         public static void ActivateWindowByTitle(string title)
         {
@@ -779,6 +851,10 @@ namespace TodayDesk
 
     public sealed class MainWindow : Window
     {
+        private const double MaxWindowWidth = 480;
+        private const double MaxWindowHeight = 620;
+        private const double CornerSnapDistance = 64;
+
         private readonly StateStore store;
         private AppState state;
         private readonly HashSet<string> openNotes;
@@ -813,11 +889,13 @@ namespace TodayDesk
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = Brushes.Transparent;
-            ResizeMode = ResizeMode.CanResize;
+            ResizeMode = ResizeMode.NoResize;
             WindowStartupLocation = WindowStartupLocation.Manual;
             ShowInTaskbar = true;
             MinWidth = 320;
             MinHeight = 400;
+            MaxWidth = MaxWindowWidth;
+            MaxHeight = Math.Max(400, Math.Min(MaxWindowHeight, SystemParameters.WorkArea.Height - 16));
             FontFamily = Theme.UiFont;
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
@@ -909,6 +987,18 @@ namespace TodayDesk
                     CaptureWindowBounds(false);
                 }
             };
+            StateChanged += delegate
+            {
+                if (WindowState != WindowState.Normal)
+                {
+                    suppressSizeSave = true;
+                    WindowState = WindowState.Normal;
+                    Width = Math.Max(320, Math.Min(MaxWindowWidth, state.Window.Width));
+                    Height = Math.Max(400, Math.Min(MaxWindowHeight, state.Window.Height));
+                    suppressSizeSave = false;
+                    ShowStatus("已阻止窗口最大化");
+                }
+            };
             Closing += OnWindowClosing;
 
             CreateTrayIcon();
@@ -932,8 +1022,17 @@ namespace TodayDesk
         private void RestoreWindowSettings()
         {
             Rect area = SystemParameters.WorkArea;
-            double width = Math.Max(320, Math.Min(520, state.Window.Width));
-            double height = Math.Max(400, Math.Min(Math.Max(400, area.Height - 24), state.Window.Height));
+            double maxHeight = Math.Max(400, Math.Min(MaxWindowHeight, area.Height - 24));
+            bool oversizedWidth = state.Window.Width > MaxWindowWidth;
+            bool oversizedHeight = state.Window.Height > maxHeight;
+            double width = oversizedWidth
+                ? 360
+                : Math.Max(320, Math.Min(MaxWindowWidth, state.Window.Width));
+            double height = oversizedHeight
+                ? Math.Min(520, maxHeight)
+                : Math.Max(400, Math.Min(maxHeight, state.Window.Height));
+            state.Window.Width = width;
+            state.Window.Height = height;
             double left = double.IsNaN(state.Window.Left)
                 ? Math.Max(area.Left + 16, area.Right - width - 24)
                 : state.Window.Left;
@@ -949,6 +1048,8 @@ namespace TodayDesk
             }
 
             Width = width;
+            MaxWidth = MaxWindowWidth;
+            MaxHeight = maxHeight;
             if (state.Window.Compact)
             {
                 MinHeight = 92;
@@ -966,6 +1067,10 @@ namespace TodayDesk
 
         private void CaptureWindowBounds(bool save)
         {
+            if (WindowState != WindowState.Normal)
+            {
+                return;
+            }
             if (state.Window.Compact)
             {
                 state.Window.Left = Left;
@@ -986,6 +1091,63 @@ namespace TodayDesk
             {
                 MarkDirty();
             }
+        }
+
+        private void SnapToScreenTopRight()
+        {
+            if (WindowState != WindowState.Normal)
+            {
+                return;
+            }
+
+            IntPtr handle = new WindowInteropHelper(this).Handle;
+            Native.RECT windowBounds;
+            Native.RECT workArea;
+            if (!Native.TryGetWindowBounds(handle, out windowBounds) ||
+                !Native.TryGetMonitorWorkArea(handle, out workArea))
+            {
+                return;
+            }
+
+            double scale = VisualTreeHelper.GetDpi(this).DpiScaleX;
+            double threshold = CornerSnapDistance * scale;
+            double dx = windowBounds.Right - workArea.Right;
+            double dy = windowBounds.Top - workArea.Top;
+            if (dx * dx + dy * dy > threshold * threshold)
+            {
+                return;
+            }
+
+            int width = Math.Max(1, windowBounds.Right - windowBounds.Left);
+            int height = Math.Max(1, windowBounds.Bottom - windowBounds.Top);
+            bool resize = false;
+            if (width > workArea.Right - workArea.Left)
+            {
+                width = workArea.Right - workArea.Left;
+                resize = true;
+            }
+            if (height > workArea.Bottom - workArea.Top)
+            {
+                height = workArea.Bottom - workArea.Top;
+                resize = true;
+            }
+
+            int left = workArea.Right - width;
+            int top = workArea.Top;
+            Native.SnapWindow(handle, left, top, width, height, resize);
+
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                state.Window.Left = Left;
+                state.Window.Top = Top;
+                if (!state.Window.Compact)
+                {
+                    state.Window.Width = Math.Min(MaxWindowWidth, ActualWidth);
+                    state.Window.Height = Math.Min(MaxWindowHeight, ActualHeight);
+                }
+                SaveNow(false);
+                ShowStatus("已吸附到屏幕右上角");
+            }), DispatcherPriority.Loaded);
         }
 
         private void Rebuild()
@@ -1059,8 +1221,8 @@ namespace TodayDesk
             resizer.DragDelta += delegate(object sender, DragDeltaEventArgs args)
             {
                 double areaHeight = SystemParameters.WorkArea.Height;
-                Width = Math.Max(320, Math.Min(520, Width + args.HorizontalChange));
-                Height = Math.Max(400, Math.Min(areaHeight - 24, Height + args.VerticalChange));
+                Width = Math.Max(320, Math.Min(MaxWindowWidth, Width + args.HorizontalChange));
+                Height = Math.Max(400, Math.Min(Math.Min(MaxWindowHeight, areaHeight - 24), Height + args.VerticalChange));
             };
             Grid.SetRowSpan(resizer, 3);
             root.Children.Add(resizer);
@@ -1138,6 +1300,7 @@ namespace TodayDesk
                     try
                     {
                         DragMove();
+                        SnapToScreenTopRight();
                     }
                     catch
                     {
